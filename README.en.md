@@ -1,5 +1,7 @@
 # Home Access Hub
 
+![Home Access Hub route probing, access statistics, and service dashboard](docs/assets/dashboard.png)
+
 [中文](README.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Security](docs/SECURITY.md)
 
 Home Access Hub is a self-hosted, route-aware portal for accessing services on a home network. It measures real latency over **native IPv6, STUN-assisted IPv4, and Cloudflare Tunnel**, then opens the fastest available route.

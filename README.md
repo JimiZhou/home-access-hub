@@ -1,5 +1,7 @@
 # Home Access Hub
 
+![Home Access Hub 路径测速、访问统计与内网服务导航界面](docs/assets/dashboard.png)
+
 [English](README.en.md) · [架构说明](docs/ARCHITECTURE.md) · [配置参考](docs/CONFIGURATION.md) · [安全说明](docs/SECURITY.md)
 
 一个面向家庭自托管环境的智能远程访问入口。浏览器会测量 **IPv6 直连、STUN IPv4 直连、Cloudflare Tunnel** 三条路径的实际延迟，并优先使用最快的可用路径访问 NAS、相册、媒体库、终端等内网 Web 服务。
