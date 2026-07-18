@@ -1,0 +1,10 @@
+[
+  {
+    "id": "nas",
+    "name": "家庭存储",
+    "description": "文件和相册管理",
+    "icon": "🗄️",
+    "category": "storage",
+    "target": "http://192.168.1.10:5000"
+  }
+]

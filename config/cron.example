@@ -1,0 +1,5 @@
+# Sync public IPv6 and STUN IPv4 every two minutes.
+*/2 * * * * cd /opt/home-access-hub && ./scripts/sync-endpoints.sh >> ./gateway/logs/sync.log 2>&1
+
+# Renew the wildcard direct-access certificate twice per month.
+17 3 1,15 * * cd /opt/home-access-hub && ./gateway/renew-cert.sh >> ./gateway/logs/cert.log 2>&1

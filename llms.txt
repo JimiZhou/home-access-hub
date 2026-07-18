@@ -1,0 +1,38 @@
+# Home Access Hub - LLM Index
+
+Primary language: Chinese. English summary: README.en.md.
+
+Read in this order:
+1. AGENTS.md - mandatory safety and repository rules
+2. README.md - project overview and operator quick start
+3. docs/ARCHITECTURE.md - traffic paths and authorization flow
+4. docs/SECURITY.md - trust boundaries and prohibited shortcuts
+5. docs/CONFIGURATION.md - environment, DNS, Tunnel and Lucky reference
+6. docs/AGENT_DEPLOYMENT.md - deterministic deployment procedure
+7. .env.example - configuration schema only; never read a real .env into output
+
+Core source:
+- server.mjs: HTTP portal, authentication, services, shares, discovery, stats
+- security-store.mjs: Passkeys, aliases, launch tokens, shares
+- game-manager.mjs: temporary Lucky game-streaming forwards
+- audit.mjs: local JSONL audit and webhook delivery
+- public/: browser UI and route probing
+- gateway/nginx/nginx.conf.template: direct and Tunnel data plane
+- gateway/sync-endpoints.mjs: Lucky endpoint to Cloudflare DNS synchronization
+
+Deployment invariants:
+- Portal hostname and Share hostname go directly to Portal through Tunnel.
+- Wildcard root hostname goes through Tunnel to Gateway port 8181.
+- Wildcard direct6 and direct4 records are DNS-only.
+- Gateway authorizes every dynamic alias through Portal.
+- Dynamic aliases must match h followed by exactly 32 lowercase hex characters.
+- Fixed service hostnames must not directly expose private services.
+- Secrets, state, logs and certificates must remain untracked.
+
+Machine checks:
+- npm run check
+- npm run render
+- npm run doctor
+- docker compose -f gateway/docker-compose.yml config
+
+Never print secrets. Report only configured/missing status and non-sensitive hostnames when the user explicitly permits it.

@@ -1,0 +1,20 @@
+{
+  "name": "home-access-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Route-aware self-hosted home access portal with IPv6, STUN IPv4 and Cloudflare Tunnel fallback.",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "init": "node scripts/init.mjs",
+    "render": "node scripts/render-config.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "check": "node --check server.mjs && node --check security-store.mjs && node --check game-manager.mjs && node --check audit.mjs && node --check public/app.js"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT",
+  "dependencies": {
+    "@simplewebauthn/browser": "^13.3.0",
+    "@simplewebauthn/server": "^13.3.2"
+  }
+}

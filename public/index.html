@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Home Access Hub</title>
+    <script>try{const theme=localStorage.getItem("home-theme");if(theme==="light"||theme==="dark")document.documentElement.dataset.theme=theme}catch{}</script>
+    <link rel="stylesheet" href="/style.css?v=0.1.0">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">HOME ACCESS NETWORK</p>
+          <h1>欢迎回家</h1>
+          <p class="subtitle">自动选择 IPv6、STUN IPv4 或 Cloudflare Tunnel。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="manage-shares" class="secondary" type="button">智能分享</button>
+          <button id="manage-games" class="secondary" type="button">游戏串流</button>
+          <button id="add-service" class="secondary" type="button">添加服务</button>
+          <button id="theme-toggle" class="secondary theme-button" type="button">◐ 系统</button>
+          <details class="action-menu">
+            <summary>更多</summary>
+            <div class="action-menu-popover">
+              <button id="manage-passkeys" type="button">Passkey</button>
+              <button id="security-settings" type="button">安全日志</button>
+              <button id="scan-services" type="button">扫描内网</button>
+              <button id="recheck" type="button">重新检测</button>
+            </div>
+          </details>
+        </div>
+      </header>
+
+      <section class="stats-panel" aria-label="远程访问统计">
+        <div class="stats-heading">
+          <div><span class="label">REMOTE ACCESS</span><h2>Home 使用统计</h2></div>
+          <span id="stats-updated">正在读取日志…</span>
+        </div>
+        <div id="stats-grid" class="stats-grid">
+          <article class="stat-card total"><span>服务打开次数</span><strong>—</strong><small>从 Home 导航发起</small></article>
+        </div>
+        <details class="access-log"><summary>最近访问记录</summary><div id="access-log" class="log-list"></div></details>
+      </section>
+
+      <section class="route-panel" aria-live="polite">
+        <div class="route-summary">
+          <div>
+            <span class="label">当前路径</span>
+            <strong id="route-name">正在检测…</strong>
+          </div>
+          <div id="route-detail" class="route-detail">正在探测可用入口</div>
+          <div class="route-actions" role="group" aria-label="路径选择">
+            <button data-route="auto" class="route-button active" type="button">自动</button>
+            <button data-route="ipv6" class="route-button" type="button">IPv6</button>
+            <button data-route="stun" class="route-button" type="button">STUN</button>
+            <button data-route="tunnel" class="route-button" type="button">Tunnel</button>
+          </div>
+        </div>
+        <div class="latency-grid">
+          <article class="latency-card" data-latency="ipv6"><span>IPv6 直连</span><strong>检测中</strong><small>等待采样</small></article>
+          <article class="latency-card" data-latency="stun"><span>STUN IPv4</span><strong>检测中</strong><small>等待端点</small></article>
+          <article class="latency-card" data-latency="tunnel"><span>CF Tunnel</span><strong>检测中</strong><small>标准 443 回退</small></article>
+        </div>
+      </section>
+
+      <section>
+        <div class="section-title">
+          <h2>内网服务</h2>
+          <span id="service-count"></span>
+        </div>
+        <div id="service-filters" class="service-filters" role="group" aria-label="服务分类"></div>
+        <div id="services" class="service-grid"></div>
+      </section>
+    </main>
+
+    <dialog id="service-dialog" class="wide-dialog">
+      <section class="service-setup-panel">
+        <div class="dialog-title"><div><span class="label">ADD INTERNAL SERVICE</span><h2>添加内网服务</h2></div><button id="close-dialog" class="icon-button" type="button">×</button></div>
+        <div class="service-add-layout">
+          <section class="embedded-discovery">
+            <div class="embedded-heading"><div><strong>自动发现</strong><p id="scan-status" class="form-hint">打开后自动扫描家庭网段。</p></div><button id="rescan" class="secondary compact" type="button">重新扫描</button></div>
+            <div id="discovery-results" class="discovery-results"></div>
+          </section>
+          <form id="service-form" class="service-form embedded-form">
+            <div><span class="label">SERVICE DETAILS</span><h3>服务信息</h3></div>
+            <label>服务 ID<input name="id" required maxlength="32" pattern="[a-z0-9][a-z0-9-]*" placeholder="例如 immich"></label>
+            <label>显示名称<input name="name" required maxlength="40" placeholder="例如 Immich 相册"></label>
+            <label>内网地址<input name="target" required placeholder="http://192.168.1.10:2283"></label>
+            <label>服务类别<select name="category" required><option value="storage">存储与文件</option><option value="media">影音媒体</option><option value="productivity">办公与笔记</option><option value="security">安全与认证</option><option value="smart-home">智能家居</option><option value="tools">开发与工具</option><option value="network">网络设备</option><option value="games">游戏</option><option value="other" selected>其他</option></select></label>
+            <label>选择图标<input name="icon" type="hidden" value="🌐"><span id="emoji-picker" class="emoji-picker" role="group" aria-label="服务图标"></span></label>
+            <label>简介<input name="description" maxlength="80" placeholder="家庭照片管理"></label>
+            <p class="form-hint">可从左侧选择扫描结果自动填写，也可手动输入。</p>
+            <p id="form-status" class="form-status"></p>
+            <button class="primary" type="submit">添加服务</button>
+          </form>
+        </div>
+      </section>
+    </dialog>
+
+    <dialog id="connect-dialog">
+      <section class="service-form">
+        <div class="dialog-title"><div><span class="label">SECURE CONNECTION</span><h2 id="connect-service-name">连接服务</h2></div><button id="close-connect" class="icon-button" type="button">×</button></div>
+        <div class="connection-summary"><span>即将创建临时入口</span><strong id="connect-route-name">自动选择</strong><small id="connect-route-detail"></small></div>
+        <p class="form-hint">入口使用随机域名和一次性启动令牌，空闲后自动失效。</p>
+        <p id="connect-status" class="form-status"></p>
+        <div class="dialog-actions"><button id="cancel-connect" class="secondary" type="button">取消</button><button id="confirm-connect" class="primary" type="button">确认创建并连接</button></div>
+      </section>
+    </dialog>
+
+    <dialog id="manage-service-dialog">
+      <form id="manage-service-form" class="service-form">
+        <div class="dialog-title"><div><span class="label">SERVICE MANAGEMENT</span><h2>管理内网服务</h2></div><button id="close-manage-service" class="icon-button" type="button">×</button></div>
+        <div class="service-address-summary"><div><span>服务 ID</span><strong id="manage-service-id"></strong></div><div><span>内网主机</span><strong id="manage-service-host"></strong></div><div><span>端口</span><strong id="manage-service-port"></strong></div></div>
+        <label>显示名称<input name="name" required maxlength="40"></label>
+        <label>内网 URL<input name="target" required placeholder="http://192.168.1.10:2283"></label>
+        <label>服务类别<select name="category" required><option value="storage">存储与文件</option><option value="media">影音媒体</option><option value="productivity">办公与笔记</option><option value="security">安全与认证</option><option value="smart-home">智能家居</option><option value="tools">开发与工具</option><option value="network">网络设备</option><option value="games">游戏</option><option value="other">其他</option></select></label>
+        <label>选择图标<input name="icon" type="hidden"><span id="manage-emoji-picker" class="emoji-picker" role="group" aria-label="服务图标"></span></label>
+        <label>简介<input name="description" maxlength="80"></label>
+        <p id="manage-service-status" class="form-status"></p>
+        <div class="dialog-actions manage-actions"><button id="delete-managed-service" class="secondary danger" type="button">删除服务</button><button class="primary" type="submit">保存修改</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="preview-dialog" class="preview-dialog">
+      <section class="preview-panel">
+        <div class="dialog-title"><div><span class="label">SERVICE PREVIEW</span><h2 id="preview-title">服务预览</h2></div><button id="close-preview" class="icon-button" type="button">×</button></div>
+        <p id="preview-meta" class="form-hint"></p>
+        <div id="preview-stage" class="preview-stage">正在生成服务截图…</div>
+      </section>
+    </dialog>
+
+    <dialog id="passkey-dialog">
+      <section class="service-form">
+        <div class="dialog-title"><div><span class="label">PASSKEY</span><h2>通行密钥</h2></div><button id="close-passkeys" class="icon-button" type="button">×</button></div>
+        <p class="form-hint">注册到 iPhone iCloud 钥匙串后，可使用 Face ID、Touch ID 或跨设备二维码登录。密码与 TOTP 保留为恢复方式。</p>
+        <div id="passkey-list" class="credential-list"></div>
+        <label>设备名称<input id="passkey-name" maxlength="60" value="iPhone Passkey"></label>
+        <p id="passkey-status" class="form-status"></p>
+        <button id="register-passkey" class="primary" type="button">注册新 Passkey</button>
+      </section>
+    </dialog>
+
+    <dialog id="share-dialog" class="wide-dialog">
+      <section class="share-panel">
+        <div class="dialog-title"><div><span class="label">SMART SHARE</span><h2>包装现有分享链接</h2></div><button id="close-shares" class="icon-button" type="button">×</button></div>
+        <p class="form-hint">先在 NAS 或 Web 应用中生成原分享链接，再粘贴到这里。接收者验证后会自动选择 IPv6、STUN 或 Tunnel，原服务仍负责文件和权限。</p>
+        <form id="share-form" class="share-form">
+          <label>所属服务<select name="service" required></select></label>
+          <label>原分享链接或路径<input name="url" required placeholder="https://nas.example.com/sharing/AbCd 或 /sharing/AbCd"></label>
+          <div class="form-row three"><label>验证码<input name="code" maxlength="16" placeholder="留空自动生成"></label><label>有效小时<input name="expiresHours" type="number" min="1" max="168" value="24"></label><label>可验证次数<input name="maxSessions" type="number" min="1" max="20" value="1"></label></div>
+          <label>入口空闲失效（分钟）<input name="idleMinutes" type="number" min="5" max="720" value="30"></label>
+          <p id="share-status" class="form-status"></p>
+          <button class="primary" type="submit">生成智能分享</button>
+        </form>
+        <div id="share-result" class="share-result"></div>
+        <div class="section-title compact-title"><h2>现有分享</h2><span id="share-count"></span></div>
+        <div id="share-list" class="share-list"></div>
+      </section>
+    </dialog>
+
+    <dialog id="security-dialog" class="wide-dialog">
+      <section class="share-panel">
+        <div class="dialog-title"><div><span class="label">SECURITY AUDIT</span><h2>日志与 Webhook</h2></div><button id="close-security" class="icon-button" type="button">×</button></div>
+        <p class="form-hint">Nginx 保存每个 HTTP 请求和上下行字节；这里展示登录、Passkey、临时入口、智能分享和未授权尝试等安全事件，并可推送到你的 Webhook。</p>
+        <form id="webhook-form" class="share-form">
+          <label class="toggle-label"><input name="enabled" type="checkbox">启用 Webhook 通知</label>
+          <label>Webhook URL<input name="url" type="url" placeholder="https://example.com/webhook/..." autocomplete="off"></label>
+          <p id="webhook-status" class="form-status"></p>
+          <div class="security-actions"><button class="primary" type="submit">保存配置</button><button id="test-webhook" class="secondary" type="button">发送测试</button></div>
+        </form>
+        <div class="section-title compact-title"><h2>最近安全事件</h2><span>最多 100 条</span></div>
+        <div id="security-log" class="security-log"></div>
+      </section>
+    </dialog>
+
+    <dialog id="game-dialog" class="wide-dialog">
+      <section class="share-panel">
+        <div class="dialog-title"><div><span class="label">IPV6 GAME STREAMING</span><h2>游戏串流</h2></div><button id="close-games" class="icon-button" type="button">×</button></div>
+        <p class="form-hint">扫描 Steam、Sunshine/Moonlight 和 PS5/Chiaki 设备。启用后 Lucky 临时开放固定 IPv6 TCP/UDP 端口，到期自动删除；不经过 Cloudflare、STUN 或海外 VPS。</p>
+        <div class="game-toolbar"><button id="scan-games" class="primary" type="button">扫描游戏设备</button><span id="game-scan-status" class="form-hint"></span></div>
+        <div id="game-devices" class="game-grid"></div>
+        <form id="game-form" class="share-form">
+          <strong>手动启用</strong>
+          <div class="form-row three"><label>类型<select name="profile" required></select></label><label>设备 IP<input name="host" required inputmode="decimal" placeholder="192.168.1.100"></label><label>开放小时<input name="hours" type="number" min="1" max="12" value="2"></label></div>
+          <p id="game-status" class="form-status"></p>
+          <button class="primary" type="submit">启用串流</button>
+        </form>
+        <div class="section-title compact-title"><h2>当前入口</h2><span id="game-count"></span></div>
+        <div id="game-sessions" class="share-list"></div>
+      </section>
+    </dialog>
+    <script src="/vendor/simplewebauthn.js"></script>
+    <script type="module" src="/app.js?v=0.1.0"></script>
+  </body>
+</html>

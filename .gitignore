@@ -1,0 +1,15 @@
+node_modules/
+.env
+services.json
+security-state.json
+game-sessions.json
+webhook-config.json
+*.jsonl
+gateway/nginx/nginx.conf
+gateway/certs/*
+!gateway/certs/.gitkeep
+gateway/logs/*
+!gateway/logs/.gitkeep
+deploy/home-access-hub.service
+.DS_Store
+*.local

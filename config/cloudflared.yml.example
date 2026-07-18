@@ -1,0 +1,11 @@
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /etc/cloudflared/YOUR_TUNNEL_UUID.json
+
+ingress:
+  - hostname: home.example.com
+    service: http://192.168.1.20:8180
+  - hostname: share.example.com
+    service: http://192.168.1.20:8180
+  - hostname: "*.example.com"
+    service: http://192.168.1.20:8181
+  - service: http_status:404
