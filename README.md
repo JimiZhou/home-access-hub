@@ -167,5 +167,3 @@ npm run doctor
 ## License
 
 [MIT](LICENSE)
-
-准备公开发布时请按 [docs/PUBLISHING.md](docs/PUBLISHING.md) 做最后检查。
