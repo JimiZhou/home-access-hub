@@ -638,24 +638,30 @@ async function handle(request, response) {
       const attempt = shareAttempts.get(key) || { count: 0, resetAt: Date.now() + 600000 };
       if (attempt.resetAt < Date.now()) Object.assign(attempt, { count: 0, resetAt: Date.now() + 600000 });
       if (attempt.count >= 5) throw new Error("验证码尝试次数过多，请十分钟后重试");
+      let opened;
       try {
-        const opened = await security.unlockShare(input.id, input.code);
-        shareAttempts.delete(key);
-        await audit.record(request, "share_unlock_success", { shareId: input.id }, { severity: "info" });
-        const endpoint = await getStunEndpoint();
-        sendJson(response, 200, {
-          urls: {
-            ipv6: aliasUrl(opened.alias, opened.launchTokens[0], "ipv6", endpoint.port),
-            stun: aliasUrl(opened.alias, opened.launchTokens[1], "stun", endpoint.port),
-            tunnel: aliasUrl(opened.alias, opened.launchTokens[2], "tunnel", endpoint.port)
-          }
-        });
+        opened = await security.unlockShare(input.id, input.code);
       } catch (error) {
         attempt.count += 1;
         shareAttempts.set(key, attempt);
         await audit.record(request, "share_unlock_failed", { shareId: input.id, reason: error.message, attempts: attempt.count }, { severity: "warning", throttleKey: key, throttleMs: 60000 });
         throw error;
       }
+      shareAttempts.delete(key);
+      await audit.record(request, "share_unlock_success", { shareId: input.id }, { severity: "info" });
+      const endpoint = await getStunEndpoint().catch(async (error) => {
+        await audit.record(request, "share_stun_fallback", { shareId: input.id, reason: error.message }, { severity: "warning", notify: false });
+        return null;
+      });
+      sendJson(response, 200, {
+        urls: {
+          ipv6: aliasUrl(opened.alias, opened.launchTokens[0], "ipv6", endpoint?.port || 0),
+          stun: endpoint
+            ? aliasUrl(opened.alias, opened.launchTokens[1], "stun", endpoint.port)
+            : aliasUrl(opened.alias, opened.launchTokens[1], "tunnel", 0),
+          tunnel: aliasUrl(opened.alias, opened.launchTokens[2], "tunnel", 0)
+        }
+      });
     } catch (error) {
       sendJson(response, 400, { error: error.message });
     }

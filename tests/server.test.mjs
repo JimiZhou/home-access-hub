@@ -207,4 +207,43 @@ describe("request error handling", () => {
       server.child.kill();
     }
   });
+
+  // A share was already consumed when the follow-up DoH lookup timed out. The
+  // endpoint then returned an error, so users lost a session without receiving
+  // any usable URL. STUN is optional and must fall back to Tunnel here.
+  it("unlocks a share with a Tunnel fallback when STUN DNS is unavailable", async () => {
+    await writeFile(join(sandbox, "services.json"), `${JSON.stringify([{
+      id: "nas",
+      name: "NAS",
+      description: "test",
+      icon: "🗄️",
+      category: "storage",
+      target: "http://192.168.1.10:5000"
+    }])}\n`);
+    const server = startServer({ AUTH_ENABLED: "false", DOH_URL: "http://127.0.0.1:1/dns-query" }, 18212);
+    await server.ready;
+    try {
+      const createResponse = await fetch("http://127.0.0.1:18212/api/shares", {
+        method: "POST",
+        headers: { Origin: "https://home.example.com", "Content-Type": "application/json" },
+        body: JSON.stringify({ service: "nas", url: "/sharing/test", code: "12345678", maxSessions: 1 })
+      });
+      assert.equal(createResponse.status, 201);
+      const created = await createResponse.json();
+      const unlockResponse = await fetch("http://127.0.0.1:18212/api/public-share/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: created.share.id, code: "12345678" })
+      });
+      assert.equal(unlockResponse.status, 200);
+      const unlocked = await unlockResponse.json();
+      assert.equal(new URL(unlocked.urls.stun).hostname.endsWith(".direct4.home.example.com"), false);
+      assert.equal(new URL(unlocked.urls.stun).hostname.endsWith(".example.com"), true);
+      assert.ok(unlocked.urls.ipv6);
+      assert.ok(unlocked.urls.tunnel);
+    } finally {
+      server.child.kill();
+      await writeFile(join(sandbox, "services.json"), "[]\n");
+    }
+  });
 });
