@@ -2,13 +2,18 @@ import { createServer } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createHmac, pbkdf2Sync, timingSafeEqual } from "node:crypto";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SecurityStore } from "./security-store.mjs";
 import { AuditLog } from "./audit.mjs";
 import { GameManager } from "./game-manager.mjs";
+import { privateTarget, sharePath } from "./lib/net-guard.mjs";
+import { atomicWriteJson } from "./lib/atomic-write.mjs";
+import { appendJsonLine, readJsonLinesTail } from "./lib/log-tail.mjs";
+import { clientAddress, parseTrustedProxies } from "./lib/client-address.mjs";
+import { escapeHtml, escapeJsonForScript } from "./lib/escape.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const publicRoot = join(root, "public");
@@ -29,17 +34,45 @@ if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lanPrefix)) throw new Error("LAN_PREFIX 
 const stunTxtName = process.env.STUN_TXT_NAME || `_stun.home.${rootDomain}`;
 const allowedOrigin = process.env.ALLOWED_ORIGIN || `https://${portalHost}`;
 const dohUrl = process.env.DOH_URL || "https://cloudflare-dns.com/dns-query";
-const authEnabled = process.env.AUTH_ENABLED === "true";
+
+// Authentication defaults to ON. Anything other than an explicit "false"
+// keeps it enabled, so a typo or a missing variable can never silently strip
+// authentication from every administrative endpoint.
+const authEnabled = String(process.env.AUTH_ENABLED ?? "true").toLowerCase() !== "false";
 const authPasswordSalt = process.env.AUTH_PASSWORD_SALT || "";
 const authPasswordHash = process.env.AUTH_PASSWORD_HASH || "";
 const authTotpSecret = process.env.AUTH_TOTP_SECRET || "";
 const authSessionSecret = process.env.AUTH_SESSION_SECRET || "";
+const cookieSecure = String(process.env.COOKIE_SECURE ?? "true").toLowerCase() !== "false";
+const trustedProxies = parseTrustedProxies(process.env.TRUSTED_PROXIES);
+const passkeyUserName = process.env.PASSKEY_USER_NAME || "owner";
+const sessionTtlSeconds = 43200;
+const cookieFlags = `Path=/; HttpOnly; ${cookieSecure ? "Secure; " : ""}SameSite=Lax`;
+
+if (authEnabled) {
+  // An empty or placeholder session secret still produces a valid HMAC, which
+  // would let anyone forge a session cookie. Refuse to start instead.
+  const missing = Object.entries({
+    AUTH_PASSWORD_SALT: authPasswordSalt,
+    AUTH_PASSWORD_HASH: authPasswordHash,
+    AUTH_TOTP_SECRET: authTotpSecret,
+    AUTH_SESSION_SECRET: authSessionSecret
+  }).filter(([, value]) => !value || value === "GENERATE_ME").map(([name]) => name);
+  if (missing.length) {
+    throw new Error(`Refusing to start: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} unset or still the GENERATE_ME placeholder. Run 'npm run init' to generate credentials, or set AUTH_ENABLED=false to knowingly run without authentication.`);
+  }
+} else {
+  console.warn("WARNING: AUTH_ENABLED=false - every administrative endpoint is exposed without authentication. Use this only on a trusted, isolated network.");
+}
+if (!cookieSecure) {
+  console.warn("WARNING: COOKIE_SECURE=false - session cookies will be sent over plain HTTP. Use this only for LAN-only access.");
+}
 const servicesPath = join(root, "services.json");
 const gatewayLogPath = process.env.GATEWAY_LOG_PATH || join(root, "gateway/logs/access.jsonl");
 const accessEventPath = join(root, "access-events.jsonl");
 const gatewaySecret = process.env.HOME_GATEWAY_SECRET || "";
-const security = new SecurityStore({ path: join(root, "security-state.json"), rpID: portalHost, origin: allowedOrigin, brandName, aliasSuffixes: [direct4Base, direct6Base, rootDomain] });
-const audit = new AuditLog({ logPath: join(root, "security-audit.jsonl"), configPath: join(root, "webhook-config.json"), brandName });
+const security = new SecurityStore({ path: join(root, "security-state.json"), rpID: portalHost, origin: allowedOrigin, brandName, userName: passkeyUserName, aliasSuffixes: [direct4Base, direct6Base, rootDomain] });
+const audit = new AuditLog({ logPath: join(root, "security-audit.jsonl"), configPath: join(root, "webhook-config.json"), brandName, trustedProxies });
 const gameManager = new GameManager({
   path: join(root, "game-sessions.json"),
   logPath: join(root, "game-access.jsonl"),
@@ -107,9 +140,13 @@ function cookies(request) {
 }
 
 function createSession() {
-  const expires = Math.floor(Date.now() / 1000) + 43200;
+  const expires = Math.floor(Date.now() / 1000) + sessionTtlSeconds;
   const signature = createHmac("sha256", authSessionSecret).update(String(expires)).digest("base64url");
   return `${expires}.${signature}`;
+}
+
+function sessionCookie() {
+  return `home_session=${createSession()}; ${cookieFlags}; Max-Age=${sessionTtlSeconds}`;
 }
 
 function validSession(request) {
@@ -120,12 +157,20 @@ function validSession(request) {
   return safeEqual(signature, expected);
 }
 
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`Request body exceeds ${maxBytes} bytes`);
+    this.name = "PayloadTooLargeError";
+    this.statusCode = 413;
+  }
+}
+
 async function readBody(request, maxBytes = 8192) {
   const chunks = [];
   let length = 0;
   for await (const chunk of request) {
     length += chunk.length;
-    if (length > maxBytes) throw new Error("Request body too large");
+    if (length > maxBytes) throw new PayloadTooLargeError(maxBytes);
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -133,7 +178,7 @@ async function readBody(request, maxBytes = 8192) {
 
 function loginPage(error = "") {
   const hasPasskey = security.credentialCount() > 0;
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Home Access Hub 登录</title><script>try{const t=localStorage.getItem("home-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch{}</script><style>:root{color-scheme:light;--bg:#f4f7fb;--text:#172033;--soft:#526079;--surface:#fff;--border:#dfe6ef;--input:#fff;--accent:#0ea5e9;--on:#fff;--shadow:0 16px 48px #33415518}:root[data-theme=dark]{color-scheme:dark;--bg:#0b1220;--text:#e7edf6;--soft:#9aa8bc;--surface:#121b2b;--border:#34445b;--input:#0b1321;--accent:#7dd3fc;--on:#07111f;--shadow:0 18px 52px #0005}@media(prefers-color-scheme:dark){:root:not([data-theme]){color-scheme:dark;--bg:#0b1220;--text:#e7edf6;--soft:#9aa8bc;--surface:#121b2b;--border:#34445b;--input:#0b1321;--accent:#7dd3fc;--on:#07111f;--shadow:0 18px 52px #0005}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:15px system-ui}.card{width:min(420px,calc(100% - 32px));padding:30px;border:1px solid var(--border);border-radius:18px;background:var(--surface);box-shadow:var(--shadow)}h1{margin:0 0 8px;font-size:32px;letter-spacing:-.03em}p{color:var(--soft);line-height:1.5}label{display:grid;gap:8px;margin-top:18px}input{width:100%;padding:13px 14px;border:1px solid var(--border);border-radius:10px;background:var(--input);color:var(--text);font:inherit}button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:10px;background:var(--accent);color:var(--on);font-weight:800;cursor:pointer}.passkey{color:var(--text);background:var(--input);border:1px solid var(--border)}.divider{display:flex;align-items:center;gap:12px;margin:22px 0;color:var(--soft);font-size:12px}.divider:before,.divider:after{content:"";height:1px;flex:1;background:var(--border)}.error{color:#e11d48}.status{min-height:20px;color:var(--accent)}</style><script src="/vendor/simplewebauthn.js"></script></head><body><section class="card"><h1>欢迎回家</h1><p>${hasPasskey ? "使用 iPhone Face ID、Touch ID 或跨设备扫码登录。" : "首次请使用密码与动态码登录，然后注册 Passkey。"}</p>${error ? `<p class="error">${error}</p>` : ""}${hasPasskey ? '<button id="passkey" class="passkey" type="button">使用 Passkey 登录</button><p id="passkey-status" class="status"></p><div class="divider">恢复方式</div>' : ""}<form method="post" action="/login"><label>密码<input name="password" type="password" autocomplete="current-password" required></label><label>六位动态码<input name="otp" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required></label><button type="submit">密码 + TOTP 登录</button></form></section>${hasPasskey ? `<script>document.querySelector('#passkey').onclick=async()=>{const status=document.querySelector('#passkey-status');status.textContent='正在调用系统 Passkey…';try{const o=await fetch('/api/passkey/auth/options',{method:'POST'}).then(r=>r.json());if(o.error)throw new Error(o.error);const credential=await SimpleWebAuthnBrowser.startAuthentication({optionsJSON:o.options});const result=await fetch('/api/passkey/auth/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flowId:o.flowId,response:credential})}).then(r=>r.json());if(!result.ok)throw new Error(result.error||'验证失败');location.href='/'}catch(e){status.textContent=e.message}}</script>` : ""}</body></html>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Home Access Hub 登录</title><script>try{const t=localStorage.getItem("home-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch{}</script><style>:root{color-scheme:light;--bg:#f4f7fb;--text:#172033;--soft:#526079;--surface:#fff;--border:#dfe6ef;--input:#fff;--accent:#0ea5e9;--on:#fff;--shadow:0 16px 48px #33415518}:root[data-theme=dark]{color-scheme:dark;--bg:#0b1220;--text:#e7edf6;--soft:#9aa8bc;--surface:#121b2b;--border:#34445b;--input:#0b1321;--accent:#7dd3fc;--on:#07111f;--shadow:0 18px 52px #0005}@media(prefers-color-scheme:dark){:root:not([data-theme]){color-scheme:dark;--bg:#0b1220;--text:#e7edf6;--soft:#9aa8bc;--surface:#121b2b;--border:#34445b;--input:#0b1321;--accent:#7dd3fc;--on:#07111f;--shadow:0 18px 52px #0005}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:15px system-ui}.card{width:min(420px,calc(100% - 32px));padding:30px;border:1px solid var(--border);border-radius:18px;background:var(--surface);box-shadow:var(--shadow)}h1{margin:0 0 8px;font-size:32px;letter-spacing:-.03em}p{color:var(--soft);line-height:1.5}label{display:grid;gap:8px;margin-top:18px}input{width:100%;padding:13px 14px;border:1px solid var(--border);border-radius:10px;background:var(--input);color:var(--text);font:inherit}button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:10px;background:var(--accent);color:var(--on);font-weight:800;cursor:pointer}.passkey{color:var(--text);background:var(--input);border:1px solid var(--border)}.divider{display:flex;align-items:center;gap:12px;margin:22px 0;color:var(--soft);font-size:12px}.divider:before,.divider:after{content:"";height:1px;flex:1;background:var(--border)}.error{color:#e11d48}.status{min-height:20px;color:var(--accent)}</style><script src="/vendor/simplewebauthn.js"></script></head><body><section class="card"><h1>欢迎回家</h1><p>${hasPasskey ? "使用 iPhone Face ID、Touch ID 或跨设备扫码登录。" : "首次请使用密码与动态码登录，然后注册 Passkey。"}</p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}${hasPasskey ? '<button id="passkey" class="passkey" type="button">使用 Passkey 登录</button><p id="passkey-status" class="status"></p><div class="divider">恢复方式</div>' : ""}<form method="post" action="/login"><label>密码<input name="password" type="password" autocomplete="current-password" required></label><label>六位动态码<input name="otp" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required></label><button type="submit">密码 + TOTP 登录</button></form></section>${hasPasskey ? `<script>document.querySelector('#passkey').onclick=async()=>{const status=document.querySelector('#passkey-status');status.textContent='正在调用系统 Passkey…';try{const o=await fetch('/api/passkey/auth/options',{method:'POST'}).then(r=>r.json());if(o.error)throw new Error(o.error);const credential=await SimpleWebAuthnBrowser.startAuthentication({optionsJSON:o.options});const result=await fetch('/api/passkey/auth/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flowId:o.flowId,response:credential})}).then(r=>r.json());if(!result.ok)throw new Error(result.error||'验证失败');location.href='/'}catch(e){status.textContent=e.message}}</script>` : ""}</body></html>`;
 }
 
 function aliasUrl(alias, launchToken, route, stunPort) {
@@ -143,46 +188,51 @@ function aliasUrl(alias, launchToken, route, stunPort) {
   return `https://${alias}.${rootDomain}${path}`;
 }
 
-function sharePath(value) {
+async function readServices() {
   try {
-    const parsed = new URL(value, "https://placeholder.invalid");
-    const result = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-    return result.startsWith("/") && result.length <= 4096 ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-function privateTarget(value) {
-  try {
-    const url = new URL(value);
-    if (!["http:", "https:"].includes(url.protocol) || url.pathname !== "/" || url.search || url.hash) return null;
-    const host = url.hostname.toLowerCase();
-    const allowed = host === "localhost" || host === "127.0.0.1" || host.startsWith("10.") || host.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-    return allowed ? url.origin : null;
-  } catch {
-    return null;
+    const parsed = JSON.parse(await readFile(servicesPath, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    // A fresh checkout has no services.json yet; treat that as "no services"
+    // rather than failing every endpoint that touches the catalogue.
+    if (error.code === "ENOENT") return [];
+    throw error;
   }
 }
 
 async function saveServices(services) {
-  await writeFile(servicesPath, `${JSON.stringify(services, null, 2)}\n`, { mode: 0o600 });
+  await atomicWriteJson(servicesPath, services);
+}
+
+// Applied to every response. The portal renders only its own bundled assets,
+// so a restrictive default-src costs nothing and blocks injected remote code.
+const securityHeaders = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Opener-Policy": "same-origin"
+};
+const htmlCsp = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src *; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+function sendHtml(response, status, body, extraHeaders = {}) {
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": htmlCsp,
+    ...securityHeaders,
+    ...extraHeaders
+  });
+  response.end(body);
 }
 
 function sendJson(response, status, body, extraHeaders = {}) {
   response.writeHead(status, {
     "Cache-Control": "no-store",
     "Content-Type": "application/json; charset=utf-8",
+    ...securityHeaders,
     ...extraHeaders
   });
   response.end(JSON.stringify(body));
-}
-
-async function jsonFetch(url, options = {}) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(10000) });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.errors?.[0]?.message || `${response.status} ${response.statusText}`);
-  return body;
 }
 
 function parseTxtAnswer(answer) {
@@ -245,10 +295,6 @@ async function getStunEndpoint() {
   return endpoint;
 }
 
-function isPrivateIPv4(host) {
-  return host === "127.0.0.1" || host.startsWith("10.") || host.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-}
-
 function requireOrigin(request) {
   return request.headers.origin === allowedOrigin;
 }
@@ -269,7 +315,9 @@ function probePort(host, port, timeout = 350) {
 function fetchPrivatePage(target, timeout = 1800) {
   return new Promise((resolve, reject) => {
     const url = new URL(target);
-    if (!isPrivateIPv4(url.hostname)) {
+    // Re-validate here as well as at the call site: this function dials an
+    // arbitrary address, so it must never rely on a caller's earlier check.
+    if (!privateTarget(url.origin)) {
       reject(new Error("仅允许预览 IPv4 私网地址"));
       return;
     }
@@ -329,7 +377,7 @@ async function describeService(host, port) {
 
 async function scanLan(force = false) {
   if (!force && scanCache.services.length && scanCache.expiresAt > Date.now()) {
-    const configured = JSON.parse(await readFile(servicesPath, "utf8"));
+    const configured = await readServices();
     const configuredTargets = new Set(configured.map((service) => service.target));
     return scanCache.services.map((service) => ({ ...service, configured: configuredTargets.has(new URL(service.url).origin) }));
   }
@@ -359,7 +407,7 @@ async function scanLan(force = false) {
       }
     });
     await Promise.all(metadataWorkers);
-    const configured = JSON.parse(await readFile(servicesPath, "utf8"));
+    const configured = await readServices();
     const configuredTargets = new Set(configured.map((service) => service.target));
     const services = described
       .map((service) => ({ ...service, configured: configuredTargets.has(new URL(service.url).origin) }))
@@ -374,19 +422,8 @@ async function scanLan(force = false) {
   }
 }
 
-async function readJsonLines(path) {
-  try {
-    return (await readFile(path, "utf8")).split("\n").filter(Boolean).flatMap((line) => {
-      try { return [JSON.parse(line)]; } catch { return []; }
-    });
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
-}
-
 async function accessStats() {
-  const [events, gatewayRequests] = await Promise.all([readJsonLines(accessEventPath), readJsonLines(gatewayLogPath)]);
+  const [events, gatewayRequests] = await Promise.all([readJsonLinesTail(accessEventPath), readJsonLinesTail(gatewayLogPath)]);
   const routes = Object.fromEntries(["ipv6", "stun", "tunnel"].map((route) => [route, { accesses: 0, requests: 0, upload: 0, download: 0 }]));
   for (const event of events) {
     if (routes[event.route]) routes[event.route].accesses += 1;
@@ -405,21 +442,20 @@ async function accessStats() {
 }
 
 async function recordAccess(request, input) {
-  if (!['ipv6', 'stun', 'tunnel'].includes(input.route)) throw new Error("无效访问渠道");
+  if (!["ipv6", "stun", "tunnel"].includes(input.route)) throw new Error("无效访问渠道");
   if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(input.service || "")) throw new Error("无效服务 ID");
-  const event = {
+  await appendJsonLine(accessEventPath, {
     timestamp: new Date().toISOString(),
     route: input.route,
     service: input.service,
-    client: String(request.headers["cf-connecting-ip"] || request.socket.remoteAddress || "unknown").slice(0, 80),
+    client: clientAddress(request, trustedProxies).slice(0, 80),
     userAgent: String(request.headers["user-agent"] || "").slice(0, 240)
-  };
-  await appendFile(accessEventPath, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+  });
 }
 
 function sharePage(share) {
-  const publicInfo = JSON.stringify({ id: share.id, service: share.serviceId, expiresAt: share.expiresAt });
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Home Access Hub 临时分享</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 10%,#07598555,transparent 30rem),#07111f;color:#f8fafc;font:15px system-ui}.card{width:min(560px,calc(100% - 28px));padding:30px;border:1px solid #334155;border-radius:24px;background:#0f172add;box-shadow:0 28px 90px #0009}h1{margin:6px 0 10px;font-size:34px}.eyebrow{color:#38bdf8;font-size:11px;font-weight:800;letter-spacing:.16em}.muted,.status{color:#94a3b8;line-height:1.6}.routes{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:22px 0}.route{padding:13px;border:1px solid #334155;border-radius:14px;background:#020617}.route strong,.route small{display:block}.route small{margin-top:5px;color:#94a3b8}.route.fast{border-color:#22c55e}.route.medium{border-color:#eab308}.route.slow{border-color:#c2410c}label{display:grid;gap:8px}input{width:100%;padding:14px;border:1px solid #334155;border-radius:12px;background:#020617;color:#fff;font:inherit;letter-spacing:.15em}button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;background:#7dd3fc;color:#07111f;font-weight:800;cursor:pointer}@media(max-width:520px){.routes{grid-template-columns:1fr}}</style></head><body><section class="card"><span class="eyebrow">HOME ACCESS SMART SHARE</span><h1>临时分享</h1><p class="muted">输入分享验证码，系统会自动选择 IPv6、STUN IPv4 或 Cloudflare Tunnel 中延迟最低的可用入口。</p><div class="routes"><div class="route" data-route="ipv6"><strong>IPv6</strong><small>检测中</small></div><div class="route" data-route="stun"><strong>STUN IPv4</strong><small>检测中</small></div><div class="route" data-route="tunnel"><strong>Tunnel</strong><small>检测中</small></div></div><form id="unlock"><label>分享验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label><button>验证并打开</button></form><p id="status" class="status">分享服务：${String(share.serviceId).replace(/[<>&]/g, "")}</p></section><script>const info=${publicInfo};const state={latencies:{},stunPort:null};const timed=async(url,mode='cors')=>{const started=performance.now();const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),3000);try{await fetch(url+'?t='+Date.now(),{cache:'no-store',credentials:'omit',mode,signal:controller.signal});return Math.round(performance.now()-started)}catch{return null}finally{clearTimeout(timer)}};const paint=(route,value)=>{state.latencies[route]=value;const card=document.querySelector('[data-route="'+route+'"]');card.classList.remove('fast','medium','slow');card.querySelector('small').textContent=value===null?'不可用':value+' ms';if(value!==null)card.classList.add(value<100?'fast':value<=500?'medium':'slow')};(async()=>{const endpoint=await fetch('/api/public-share/stun',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);state.stunPort=endpoint?.port||null;await Promise.all([timed('https://${probeDirect6Host}:${direct6Port}/healthz','no-cors').then(v=>paint('ipv6',v)),endpoint?timed('https://${probeDirect4Host}:'+endpoint.port+'/healthz','no-cors').then(v=>paint('stun',v)):paint('stun',null),timed('/healthz').then(v=>paint('tunnel',v))])})();document.querySelector('#unlock').onsubmit=async event=>{event.preventDefault();const status=document.querySelector('#status');status.textContent='正在验证并生成临时入口…';try{const response=await fetch('/api/public-share/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:info.id,code:new FormData(event.target).get('code')})});const result=await response.json();if(!response.ok)throw new Error(result.error||'验证失败');const available=Object.entries(state.latencies).filter(([,v])=>v!==null).sort((a,b)=>a[1]-b[1]);const route=available[0]?.[0]||'tunnel';location.href=result.urls[route]}catch(error){status.textContent=error.message}}</script></body></html>`;
+  const publicInfo = escapeJsonForScript({ id: share.id, service: share.serviceId, expiresAt: share.expiresAt });
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Home Access Hub 临时分享</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 10%,#07598555,transparent 30rem),#07111f;color:#f8fafc;font:15px system-ui}.card{width:min(560px,calc(100% - 28px));padding:30px;border:1px solid #334155;border-radius:24px;background:#0f172add;box-shadow:0 28px 90px #0009}h1{margin:6px 0 10px;font-size:34px}.eyebrow{color:#38bdf8;font-size:11px;font-weight:800;letter-spacing:.16em}.muted,.status{color:#94a3b8;line-height:1.6}.routes{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:22px 0}.route{padding:13px;border:1px solid #334155;border-radius:14px;background:#020617}.route strong,.route small{display:block}.route small{margin-top:5px;color:#94a3b8}.route.fast{border-color:#22c55e}.route.medium{border-color:#eab308}.route.slow{border-color:#c2410c}label{display:grid;gap:8px}input{width:100%;padding:14px;border:1px solid #334155;border-radius:12px;background:#020617;color:#fff;font:inherit;letter-spacing:.15em}button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;background:#7dd3fc;color:#07111f;font-weight:800;cursor:pointer}@media(max-width:520px){.routes{grid-template-columns:1fr}}</style></head><body><section class="card"><span class="eyebrow">HOME ACCESS SMART SHARE</span><h1>临时分享</h1><p class="muted">输入分享验证码，系统会自动选择 IPv6、STUN IPv4 或 Cloudflare Tunnel 中延迟最低的可用入口。</p><div class="routes"><div class="route" data-route="ipv6"><strong>IPv6</strong><small>检测中</small></div><div class="route" data-route="stun"><strong>STUN IPv4</strong><small>检测中</small></div><div class="route" data-route="tunnel"><strong>Tunnel</strong><small>检测中</small></div></div><form id="unlock"><label>分享验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label><button>验证并打开</button></form><p id="status" class="status">分享服务：${escapeHtml(share.serviceId)}</p></section><script>const info=${publicInfo};const state={latencies:{},stunPort:null};const timed=async(url,mode='cors')=>{const started=performance.now();const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),3000);try{await fetch(url+'?t='+Date.now(),{cache:'no-store',credentials:'omit',mode,signal:controller.signal});return Math.round(performance.now()-started)}catch{return null}finally{clearTimeout(timer)}};const paint=(route,value)=>{state.latencies[route]=value;const card=document.querySelector('[data-route="'+route+'"]');card.classList.remove('fast','medium','slow');card.querySelector('small').textContent=value===null?'不可用':value+' ms';if(value!==null)card.classList.add(value<100?'fast':value<=500?'medium':'slow')};(async()=>{const endpoint=await fetch('/api/public-share/stun?share='+encodeURIComponent(info.id),{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);state.stunPort=endpoint?.port||null;await Promise.all([timed('https://${probeDirect6Host}:${direct6Port}/healthz','no-cors').then(v=>paint('ipv6',v)),endpoint?timed('https://${probeDirect4Host}:'+endpoint.port+'/healthz','no-cors').then(v=>paint('stun',v)):paint('stun',null),timed('/healthz').then(v=>paint('tunnel',v))])})();document.querySelector('#unlock').onsubmit=async event=>{event.preventDefault();const status=document.querySelector('#status');status.textContent='正在验证并生成临时入口…';try{const response=await fetch('/api/public-share/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:info.id,code:new FormData(event.target).get('code')})});const result=await response.json();if(!response.ok)throw new Error(result.error||'验证失败');const available=Object.entries(state.latencies).filter(([,v])=>v!==null).sort((a,b)=>a[1]-b[1]);const route=available[0]?.[0]||'tunnel';location.href=result.urls[route]}catch(error){status.textContent=error.message}}</script></body></html>`;
 }
 
 async function serveStatic(requestPath, response) {
@@ -441,7 +477,8 @@ async function serveStatic(requestPath, response) {
     const data = await readFile(filePath);
     response.writeHead(200, {
       "Cache-Control": "no-cache, no-store, must-revalidate",
-      "Content-Type": contentTypes[extname(filePath)] || "application/octet-stream"
+      "Content-Type": contentTypes[extname(filePath)] || "application/octet-stream",
+      ...securityHeaders
     });
     response.end(data);
   } catch {
@@ -451,8 +488,19 @@ async function serveStatic(requestPath, response) {
 }
 
 await Promise.all([security.init(), audit.init(), gameManager.init()]);
+function pruneAttempts() {
+  // These maps are keyed by client address and were never pruned, so they grew
+  // for the lifetime of the process.
+  for (const map of [loginAttempts, shareAttempts]) {
+    for (const [key, attempt] of map) if (attempt.resetAt < Date.now()) map.delete(key);
+  }
+}
+
 setInterval(async () => {
   try {
+    pruneAttempts();
+    audit.prune();
+    await security.cleanup();
     const closed = await gameManager.cleanup();
     const systemRequest = { headers: { host: portalHost, "user-agent": `${brandName} scheduler` }, socket: { remoteAddress: "local-scheduler" } };
     for (const session of closed) await audit.record(systemRequest, "game_stream_auto_disabled", { profile: session.profileId, host: session.host, domain: session.domain }, { severity: "warning" });
@@ -461,7 +509,7 @@ setInterval(async () => {
   }
 }, 60000).unref();
 
-createServer(async (request, response) => {
+async function handle(request, response) {
   const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
 
   if (request.method === "OPTIONS") {
@@ -478,19 +526,6 @@ createServer(async (request, response) => {
     sendJson(response, 200, { ok: true, timestamp: Date.now() }, {
       "Access-Control-Allow-Origin": allowedOrigin,
       "Timing-Allow-Origin": allowedOrigin
-    });
-    return;
-  }
-
-  if (url.pathname === "/api/runtime-config") {
-    sendJson(response, 200, {
-      brandName,
-      rootDomain,
-      shareBaseUrl: `https://${shareHost}`,
-      direct6Port,
-      probeDirect6Url: `https://${probeDirect6Host}:${direct6Port}/healthz`,
-      probeDirect4Host,
-      lanCidr: `${lanPrefix}.0/24`
     });
     return;
   }
@@ -519,7 +554,7 @@ createServer(async (request, response) => {
       const input = JSON.parse(await readBody(request, 65536));
       await security.verifyAuthentication(input.flowId, input.response);
       await audit.record(request, "login_passkey_success", {}, { severity: "info" });
-      sendJson(response, 200, { ok: true }, { "Set-Cookie": `home_session=${createSession()}; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax` });
+      sendJson(response, 200, { ok: true }, { "Set-Cookie": sessionCookie() });
     } catch (error) {
       await audit.record(request, "login_passkey_failed", { reason: error.message }, { severity: "warning", throttleKey: audit.client(request), throttleMs: 60000 });
       sendJson(response, 400, { error: error.message });
@@ -536,7 +571,7 @@ createServer(async (request, response) => {
       response.writeHead(302, {
         Location: opened.redirectPath,
         "Cache-Control": "no-store",
-        "Set-Cookie": `home_access=${opened.accessToken}; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax`
+        "Set-Cookie": `home_access=${opened.accessToken}; ${cookieFlags}; Max-Age=${sessionTtlSeconds}`
       });
       response.end();
     } catch (error) {
@@ -578,12 +613,15 @@ createServer(async (request, response) => {
       response.end("分享不存在或已过期");
       return;
     }
-    response.writeHead(200, { "Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8" });
-    response.end(sharePage(share));
+    sendHtml(response, 200, sharePage(share));
     return;
   }
 
   if (url.pathname === "/api/public-share/stun") {
+    if (!security.getShare(url.searchParams.get("share") || "")) {
+      sendJson(response, 404, { error: "分享不存在或已过期" });
+      return;
+    }
     try {
       sendJson(response, 200, await getStunEndpoint());
     } catch (error) {
@@ -595,7 +633,7 @@ createServer(async (request, response) => {
   if (url.pathname === "/api/public-share/unlock" && request.method === "POST") {
     try {
       const input = JSON.parse(await readBody(request, 4096));
-      const client = String(request.headers["cf-connecting-ip"] || request.socket.remoteAddress || "unknown");
+      const client = clientAddress(request, trustedProxies);
       const key = `${client}:${input.id}`;
       const attempt = shareAttempts.get(key) || { count: 0, resetAt: Date.now() + 600000 };
       if (attempt.resetAt < Date.now()) Object.assign(attempt, { count: 0, resetAt: Date.now() + 600000 });
@@ -625,18 +663,21 @@ createServer(async (request, response) => {
   }
 
   if (authEnabled && url.pathname === "/login" && request.method === "GET") {
-    response.writeHead(200, { "Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8" });
-    response.end(loginPage());
+    sendHtml(response, 200, loginPage());
     return;
   }
 
   if (authEnabled && url.pathname === "/login" && request.method === "POST") {
-    const client = String(request.headers["cf-connecting-ip"] || request.socket.remoteAddress || "unknown");
+    // Browsers send Origin on cross-site form posts, so this blocks login CSRF.
+    if (request.headers.origin && !requireOrigin(request)) {
+      sendHtml(response, 403, loginPage("请求来源无效。"));
+      return;
+    }
+    const client = clientAddress(request, trustedProxies);
     const attempt = loginAttempts.get(client) || { count: 0, resetAt: Date.now() + 300000 };
     if (attempt.resetAt < Date.now()) Object.assign(attempt, { count: 0, resetAt: Date.now() + 300000 });
     if (attempt.count >= 8) {
-      response.writeHead(429, { "Content-Type": "text/html; charset=utf-8" });
-      response.end(loginPage("尝试次数过多，请五分钟后重试。"));
+      sendHtml(response, 429, loginPage("尝试次数过多，请五分钟后重试。"));
       return;
     }
 
@@ -646,7 +687,9 @@ createServer(async (request, response) => {
       await audit.record(request, "login_totp_success", {}, { severity: "info" });
       response.writeHead(303, {
         Location: "/",
-        "Set-Cookie": `home_session=${createSession()}; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax`
+        "Cache-Control": "no-store",
+        "Set-Cookie": sessionCookie(),
+        ...securityHeaders
       });
       response.end();
       return;
@@ -655,21 +698,33 @@ createServer(async (request, response) => {
     attempt.count += 1;
     loginAttempts.set(client, attempt);
     await audit.record(request, "login_totp_failed", { attempts: attempt.count }, { severity: "warning", throttleKey: client, throttleMs: 60000 });
-    response.writeHead(401, { "Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8" });
-    response.end(loginPage("密码或动态码不正确。"));
+    sendHtml(response, 401, loginPage("密码或动态码不正确。"));
     return;
   }
 
   if (authEnabled && url.pathname === "/logout") {
     await audit.record(request, "logout", {}, { severity: "info" });
-    response.writeHead(303, { Location: "/login", "Set-Cookie": "home_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax" });
+    response.writeHead(303, { Location: "/login", "Cache-Control": "no-store", "Set-Cookie": `home_session=; ${cookieFlags}; Max-Age=0`, ...securityHeaders });
     response.end();
     return;
   }
 
   if (authEnabled && !validSession(request)) {
-    response.writeHead(303, { Location: "/login", "Cache-Control": "no-store" });
+    response.writeHead(303, { Location: "/login", "Cache-Control": "no-store", ...securityHeaders });
     response.end();
+    return;
+  }
+
+  if (url.pathname === "/api/runtime-config") {
+    sendJson(response, 200, {
+      brandName,
+      rootDomain,
+      shareBaseUrl: `https://${shareHost}`,
+      direct6Port,
+      probeDirect6Url: `https://${probeDirect6Host}:${direct6Port}/healthz`,
+      probeDirect4Host,
+      lanCidr: `${lanPrefix}.0/24`
+    });
     return;
   }
 
@@ -708,7 +763,7 @@ createServer(async (request, response) => {
   }
 
   if (url.pathname === "/api/security/audit" && request.method === "GET") {
-    const entries = await readJsonLines(join(root, "security-audit.jsonl"));
+    const entries = await readJsonLinesTail(join(root, "security-audit.jsonl"));
     sendJson(response, 200, { entries: entries.slice(-100).reverse() });
     return;
   }
@@ -818,7 +873,7 @@ createServer(async (request, response) => {
     }
     try {
       const input = JSON.parse(await readBody(request, 4096));
-      const services = JSON.parse(await readFile(servicesPath, "utf8"));
+      const services = await readServices();
       const service = services.find((entry) => entry.id === input.service);
       if (!service) throw new Error("服务不存在");
       const route = ["ipv6", "stun", "tunnel"].includes(input.route) ? input.route : "tunnel";
@@ -844,7 +899,7 @@ createServer(async (request, response) => {
     }
     try {
       const input = JSON.parse(await readBody(request, 16384));
-      const services = JSON.parse(await readFile(servicesPath, "utf8"));
+      const services = await readServices();
       const service = services.find((entry) => entry.id === input.service);
       if (!service) throw new Error("服务不存在");
       const path = sharePath(String(input.url || ""));
@@ -932,7 +987,7 @@ createServer(async (request, response) => {
   }
 
   if (url.pathname === "/api/services" && request.method === "GET") {
-    const services = JSON.parse(await readFile(join(root, "services.json"), "utf8"));
+    const services = await readServices();
     sendJson(response, 200, { services });
     return;
   }
@@ -953,7 +1008,7 @@ createServer(async (request, response) => {
       if (!name || name.length > 40) throw new Error("服务名称不能为空且不能超过 40 字");
       if (!target) throw new Error("内网地址必须是无路径的 HTTP/HTTPS 私网地址，例如 http://192.168.1.10:8080");
 
-      const services = JSON.parse(await readFile(servicesPath, "utf8"));
+      const services = await readServices();
       if (services.some((service) => service.id === id)) throw new Error("该服务 ID 已存在");
       const service = {
         id,
@@ -993,7 +1048,7 @@ createServer(async (request, response) => {
       if (!name || name.length > 40) throw new Error("服务名称不能为空且不能超过 40 字");
       if (!target) throw new Error("内网地址必须是无路径的 HTTP/HTTPS 私网地址，例如 http://192.168.1.10:8080");
 
-      const services = JSON.parse(await readFile(servicesPath, "utf8"));
+      const services = await readServices();
       const index = services.findIndex((entry) => entry.id === id);
       if (index < 0) {
         sendJson(response, 404, { error: "服务不存在" });
@@ -1033,7 +1088,7 @@ createServer(async (request, response) => {
     }
 
     try {
-      const services = JSON.parse(await readFile(servicesPath, "utf8"));
+      const services = await readServices();
       const service = services.find((entry) => entry.id === id);
       if (!service) {
         sendJson(response, 404, { error: "服务不存在" });
@@ -1059,6 +1114,24 @@ createServer(async (request, response) => {
   }
 
   await serveStatic(url.pathname, response);
+}
+
+createServer((request, response) => {
+  handle(request, response).catch((error) => {
+    // Without this the rejected handler promise becomes an unhandled rejection
+    // and Node exits, so any request that threw could take the portal offline.
+    const status = Number(error?.statusCode) || 500;
+    if (status >= 500) console.error(`Unhandled error for ${request.method} ${request.url}:`, error);
+    if (response.headersSent) {
+      response.destroy();
+      return;
+    }
+    sendJson(response, status, { error: status === 413 ? "Request body too large" : "Internal server error" });
+  });
 }).listen(port, host, () => {
   console.log(`Home route portal listening on http://${host}:${port}`);
 });
+
+// Last-resort guards: log and keep serving rather than dying silently.
+process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));
+process.on("uncaughtException", (error) => console.error("Uncaught exception:", error));

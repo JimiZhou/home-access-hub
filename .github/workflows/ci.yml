@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22.x", "24.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Fail if a secret-looking value is committed
+        run: |
+          # Match secret assignments, then drop documented placeholders
+          # (your_token, GENERATE_ME, <fill-me>, xxx...).
+          if git grep -nIE '(AUTH_PASSWORD_HASH|AUTH_SESSION_SECRET|HOME_GATEWAY_SECRET|CF_API_TOKEN|LUCKY_OPEN_TOKEN|CLOUDFLARE_DNS_API_TOKEN)=[A-Za-z0-9_-]{8,}' \
+               -- . ':!.env.example' \
+             | grep -vEi '=(your_|my_|GENERATE_ME|replace|example|placeholder|<|x{4,}|\$)'; then
+            echo "::error::A populated secret appears to be committed."
+            exit 1
+          fi

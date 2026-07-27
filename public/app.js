@@ -29,7 +29,12 @@ const serviceCategories = [
 ];
 
 const runtimeConfig = await fetch("/api/runtime-config", { cache: "no-store" }).then((response) => {
-  if (!response.ok) throw new Error("无法读取运行时网络配置");
+  // This endpoint sits behind the session gate, so an expired session yields
+  // the login page rather than JSON. Send the user there instead of failing.
+  if (!response.ok || !(response.headers.get("content-type") || "").includes("application/json")) {
+    window.location.href = "/login";
+    throw new Error("无法读取运行时网络配置");
+  }
   return response.json();
 });
 

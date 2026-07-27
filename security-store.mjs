@@ -1,5 +1,6 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { atomicWriteJson } from "./lib/atomic-write.mjs";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -10,13 +11,15 @@ import {
 const now = () => Date.now();
 const token = (bytes = 24) => randomBytes(bytes).toString("hex");
 const digest = (value) => createHash("sha256").update(String(value)).digest("hex");
+const SHARE_RETENTION_MS = 7 * 24 * 3600000;
 
 export class SecurityStore {
-  constructor({ path, rpID, origin, brandName = "Home Access Hub", aliasSuffixes = [] }) {
+  constructor({ path, rpID, origin, brandName = "Home Access Hub", userName = "owner", aliasSuffixes = [] }) {
     this.path = path;
     this.rpID = rpID;
     this.origin = origin;
     this.brandName = brandName;
+    this.userName = userName;
     this.aliasSuffixes = aliasSuffixes.map((suffix) => `.${suffix}`);
     this.state = { credentials: [], aliases: [], shares: [] };
     this.registrationFlows = new Map();
@@ -35,7 +38,7 @@ export class SecurityStore {
   }
 
   async save() {
-    await writeFile(this.path, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
+    await atomicWriteJson(this.path, this.state);
   }
 
   credentialCount() {
@@ -46,8 +49,8 @@ export class SecurityStore {
     const options = await generateRegistrationOptions({
       rpName: this.brandName,
       rpID: this.rpID,
-      userName: "jimi",
-      userDisplayName: "Home owner",
+      userName: this.userName,
+      userDisplayName: this.userName,
       attestationType: "none",
       authenticatorSelection: { residentKey: "required", userVerification: "required" },
       excludeCredentials: this.state.credentials.map((credential) => ({ id: credential.id, transports: credential.transports }))
@@ -182,13 +185,17 @@ export class SecurityStore {
     const aliasName = this.aliasFromHost(host);
     const alias = this.state.aliases.find((entry) => entry.alias === aliasName && !entry.revoked);
     if (!alias || !accessToken || !alias.accessHash || !safeEqual(alias.accessHash, digest(accessToken))) return null;
+    const previous = alias.lastAccessAt;
     alias.lastAccessAt = now();
+    // Persist at most once a minute: every proxied request lands here, but an
+    // in-memory-only update means idle expiry resets on restart.
+    if (alias.lastAccessAt - previous > 60000) await this.save();
     return { target: alias.target, serviceId: alias.serviceId, kind: alias.kind };
   }
 
   async createShare({ serviceId, target, path, code, expiresHours = 24, idleMinutes = 30, maxSessions = 1 }) {
     const id = token(18);
-    const generatedCode = code || String(Math.floor(10000000 + Math.random() * 90000000));
+    const generatedCode = code || String(randomInt(10000000, 100000000));
     const salt = token(16);
     this.state.shares.push({
       id,
@@ -261,11 +268,14 @@ export class SecurityStore {
   }
 
   async cleanup(save = true) {
-    const before = this.state.aliases.length;
+    const before = this.state.aliases.length + this.state.shares.length;
     this.state.aliases = this.state.aliases.filter((alias) => !alias.revoked && alias.expiresAt > now() && alias.lastAccessAt + alias.idleMs > now());
+    // Expired shares were never pruned, so the state file grew without bound.
+    // Keep revoked/expired shares briefly so the UI can still show them.
+    this.state.shares = this.state.shares.filter((share) => share.expiresAt + SHARE_RETENTION_MS > now());
     for (const [id, flow] of this.registrationFlows) if (flow.expiresAt < now()) this.registrationFlows.delete(id);
     for (const [id, flow] of this.authenticationFlows) if (flow.expiresAt < now()) this.authenticationFlows.delete(id);
-    if (save && before !== this.state.aliases.length) await this.save();
+    if (save && before !== this.state.aliases.length + this.state.shares.length) await this.save();
   }
 }
 

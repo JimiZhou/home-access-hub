@@ -30,6 +30,17 @@
 
 `PORTAL_HOST` 同时是 WebAuthn RP ID。部署后修改它会使已注册 Passkey 失效。
 
+### 安全开关
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `AUTH_ENABLED` | `true` | **默认开启**。只有精确值 `false` 才会关闭认证，关闭后所有管理接口无鉴权暴露，且启动时会打印警告。 |
+| `TRUSTED_PROXIES` | `127.0.0.1,::1` | 允许设置 `CF-Connecting-IP` / `X-Forwarded-For` 的对端地址（逗号分隔）。不在列表内的来源一律按真实 socket 地址限流。**填得过宽会让登录限流可被绕过。** |
+| `COOKIE_SECURE` | `true` | 会话 Cookie 是否带 `Secure`。默认 `true`，浏览器只在 HTTPS 下保存；如果需要通过局域网 HTTP 直接访问门户，设为 `false`，否则会陷入登录跳转循环。 |
+| `PASSKEY_USER_NAME` | `owner` | 注册 Passkey 时认证器上显示的账户名。 |
+
+若 `AUTH_ENABLED` 未显式设为 `false`，而上述任一密钥为空或仍是 `GENERATE_ME`，服务会**拒绝启动**并提示运行 `npm run init`。这是为了避免空密钥仍能签出合法会话 Cookie。
+
 ### Cloudflare
 
 | 变量 | 用途 |

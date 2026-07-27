@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { atomicWriteJson } from "./lib/atomic-write.mjs";
+import { appendJsonLine } from "./lib/log-tail.mjs";
 import { connect } from "node:net";
 
 export const GAME_PROFILES = {
@@ -87,7 +89,7 @@ export class GameManager {
   }
 
   async save() {
-    await writeFile(this.path, `${JSON.stringify(this.sessions, null, 2)}\n`, { mode: 0o600 });
+    await atomicWriteJson(this.path, this.sessions);
   }
 
   async lucky(path, options = {}) {
@@ -253,7 +255,7 @@ export class GameManager {
       try {
         const result = await this.lucky(`/api/portforward/${encodeURIComponent(rule.key)}/logs?pageSize=1000&page=1`);
         for (const entry of result.logs || []) {
-          await appendFile(this.logPath, `${JSON.stringify({
+          await appendJsonLine(this.logPath, {
             archivedAt: new Date().toISOString(),
             sessionId: session.id,
             domain: session.domain,
@@ -265,7 +267,7 @@ export class GameManager {
             logTime: entry.LogTime,
             level: entry.Level,
             message: entry.LogContent
-          })}\n`, { mode: 0o600 });
+          });
         }
       } catch {
         // Rule cleanup must continue even when Lucky has no logs.

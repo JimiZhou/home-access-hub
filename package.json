@@ -1,20 +1,46 @@
 {
   "name": "home-access-hub",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
   "description": "Route-aware self-hosted home access portal with IPv6, STUN IPv4 and Cloudflare Tunnel fallback.",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/JimiZhou/home-access-hub#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JimiZhou/home-access-hub.git"
+  },
+  "bugs": {
+    "url": "https://github.com/JimiZhou/home-access-hub/issues"
+  },
+  "keywords": [
+    "self-hosted",
+    "homelab",
+    "reverse-proxy",
+    "cloudflare-tunnel",
+    "ipv6",
+    "stun",
+    "webauthn",
+    "passkey"
+  ],
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
     "init": "node scripts/init.mjs",
     "render": "node scripts/render-config.mjs",
     "doctor": "node scripts/doctor.mjs",
-    "check": "node --check server.mjs && node --check security-store.mjs && node --check game-manager.mjs && node --check audit.mjs && node --check public/app.js"
+    "lint": "eslint .",
+    "test": "node --test \"tests/**/*.test.mjs\"",
+    "check": "npm run lint && npm test"
   },
-  "engines": { "node": ">=22" },
-  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
     "@simplewebauthn/browser": "^13.3.0",
     "@simplewebauthn/server": "^13.3.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.8.0",
+    "globals": "^17.8.0"
   }
 }
