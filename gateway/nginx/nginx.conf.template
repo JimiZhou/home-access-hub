@@ -41,6 +41,10 @@ http {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:TLS:20m;
 
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
     location = /healthz {
       access_log off;
       add_header Access-Control-Allow-Origin "{{ALLOWED_ORIGIN}}" always;
@@ -95,6 +99,11 @@ http {
     listen [::]:8181;
     server_name *.{{ROOT_DOMAIN}};
     access_log /logs/access.jsonl home_json;
+
+    # TLS is terminated by Cloudflare in front of this listener.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
 
     location = /_home/check {
       internal;
