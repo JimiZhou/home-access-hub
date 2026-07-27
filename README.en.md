@@ -77,7 +77,25 @@ See the Chinese [README](README.md) and [configuration reference](docs/CONFIGURA
 - Secrets, certificates, logs, state, and local services are excluded by `.gitignore`.
 - Game-streaming ports bypass HTTP authentication and must be opened only temporarily.
 
-Read [docs/SECURITY.md](docs/SECURITY.md) before exposing any route.
+- Service targets must be private IPv4 **literals**; hostnames such as `10.foo.example.com` are rejected, which blocks SSRF and DNS rebinding.
+- Rate limits key on the real socket peer. `CF-Connecting-IP` is honoured only from peers listed in `TRUSTED_PROXIES`.
+
+Read [SECURITY.md](SECURITY.md) and [docs/SECURITY.md](docs/SECURITY.md) before exposing any route.
+
+## Upgrading from 0.1.x
+
+0.2.0 tightens several defaults:
+
+| Change | Impact | Action |
+|---|---|---|
+| `AUTH_ENABLED` now defaults to `true` | Deployments that never set it were running **unauthenticated** | Make sure all four `AUTH_*` secrets are present |
+| Startup fails on empty or `GENERATE_ME` secrets | An empty `AUTH_SESSION_SECRET` let anyone forge a session cookie | Run `npm run init` |
+| New `TRUSTED_PROXIES` | Defaults to `127.0.0.1,::1` | Add any additional reverse proxy in front of the portal |
+| New `COOKIE_SECURE` | Session cookies carry `Secure` and are dropped over plain HTTP | Set to `false` for LAN HTTP access |
+| `/api/runtime-config` moved behind the session gate | Returns 303 when unauthenticated | None; the frontend handles it |
+| `/api/public-share/stun` requires a valid share id | It previously published the live STUN port to anyone | None; the share page handles it |
+
+No data migration is required.
 
 ## Agent deployment
 

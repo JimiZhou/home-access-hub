@@ -150,7 +150,25 @@ npm run doctor
 - 游戏串流不是 HTTP，无法使用 Portal 的 Cookie 鉴权，应只短时开启并依赖协议自身认证。
 - 不建议直接公开路由器后台、数据库或无认证管理接口。
 
-部署前请完整阅读 [docs/SECURITY.md](docs/SECURITY.md)。
+- 服务目标地址只接受私网 IPv4 **字面量**，主机名（含 `10.foo.example.com` 这类前缀伪装）一律拒绝，以阻断 SSRF 与 DNS rebinding。
+- 登录限流按真实连接来源计算；只有 `TRUSTED_PROXIES` 列出的对端才被采信 `CF-Connecting-IP`。
+
+部署前请完整阅读 [SECURITY.md](SECURITY.md) 与 [docs/SECURITY.md](docs/SECURITY.md)。
+
+## 从 0.1.x 升级
+
+0.2.0 收紧了若干默认值，升级后请检查：
+
+| 变化 | 影响 | 处理 |
+|---|---|---|
+| `AUTH_ENABLED` 默认为 `true` | 之前未设置该变量的部署是**无鉴权**运行的，升级后会要求登录 | 确认 `.env` 中四个 `AUTH_*` 密钥齐全；缺失时服务会拒绝启动并提示 |
+| 密钥为空或为 `GENERATE_ME` 时拒绝启动 | 空 `AUTH_SESSION_SECRET` 曾可让任何人伪造会话 Cookie | 运行 `npm run init`，或手工填入随机值 |
+| 新增 `TRUSTED_PROXIES` | 默认只信任 `127.0.0.1,::1` | 若 Portal 前面还有别的反代，把它的地址加进去 |
+| 新增 `COOKIE_SECURE` | 会话 Cookie 默认带 `Secure`，HTTP 下不会保存 | 需要局域网 HTTP 直连门户时设为 `false` |
+| `/api/runtime-config` 移到登录之后 | 未登录访问返回 303 | 无需处理，前端已适配 |
+| `/api/public-share/stun` 需要合法分享 ID | 该接口曾向任何人公开实时 STUN 端口 | 无需处理，分享页已适配 |
+
+无需迁移数据：`security-state.json` 与 `services.json` 格式不变。
 
 ## Agent / LLM 部署
 
@@ -159,10 +177,14 @@ npm run doctor
 ## 开发
 
 ```bash
-npm run check
-npm run render
-npm run doctor
+npm run lint     # ESLint
+npm test         # node:test 单元与集成测试
+npm run check    # lint + test
+npm run render   # 渲染 nginx / systemd 配置
+npm run doctor   # 检查环境变量完整性
 ```
+
+CI 会在 Node 22 与 24 上运行 lint、测试与 `npm audit`。
 
 ## License
 

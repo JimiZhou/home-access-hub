@@ -24,9 +24,6 @@ const base32 = (buffer) => {
 const salt = randomHex(16);
 const totp = base32(randomBytes(20));
 const replacements = {
-  "example.com": domain,
-  "192.168.1.20": portalIp,
-  "192.168.1": lanPrefix,
   AUTH_PASSWORD_SALT: salt,
   AUTH_PASSWORD_HASH: pbkdf2Sync(password, salt, 210000, 32, "sha256").toString("hex"),
   AUTH_TOTP_SECRET: totp,
