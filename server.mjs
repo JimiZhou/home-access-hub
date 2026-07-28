@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createHmac, pbkdf2Sync, timingSafeEqual } from "node:crypto";
+import { resolveTxt } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { extname, join } from "node:path";
@@ -94,7 +95,7 @@ const contentTypes = {
 };
 const serviceCategories = new Set(["storage", "media", "productivity", "security", "smart-home", "tools", "network", "games", "other"]);
 
-let endpointCache = { expiresAt: 0, value: null };
+let endpointCache = { expiresAt: 0, staleUntil: 0, value: null };
 let scanCache = { expiresAt: 0, services: [] };
 
 function base32Decode(value) {
@@ -267,31 +268,58 @@ function parseTxtAnswer(answer) {
   return null;
 }
 
+function resolveTxtWithTimeout(name, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("DNS resolver timeout")), timeoutMs);
+    resolveTxt(name).then(
+      (records) => {
+        clearTimeout(timer);
+        resolve(records);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 async function getStunEndpoint() {
   if (endpointCache.value && endpointCache.expiresAt > Date.now()) return endpointCache.value;
 
-  const query = new URL(dohUrl);
-  query.searchParams.set("name", stunTxtName);
-  query.searchParams.set("type", "TXT");
-
-  const dnsResponse = await fetch(query, {
-    headers: { accept: "application/dns-json" },
-    signal: AbortSignal.timeout(3000)
-  });
-
-  if (!dnsResponse.ok) throw new Error(`DNS query failed: ${dnsResponse.status}`);
-
-  const dnsResult = await dnsResponse.json();
-  const endpoint = dnsResult.Answer
-    ?.filter((record) => record.type === 16)
-    .map((record) => parseTxtAnswer(record.data))
-    .find(Boolean);
-
-  if (!endpoint || endpoint.port < 1 || endpoint.port > 65535) {
-    throw new Error(`No valid STUN endpoint in ${stunTxtName}`);
+  let endpoint = null;
+  try {
+    const query = new URL(dohUrl);
+    query.searchParams.set("name", stunTxtName);
+    query.searchParams.set("type", "TXT");
+    const dnsResponse = await fetch(query, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!dnsResponse.ok) throw new Error(`DNS query failed: ${dnsResponse.status}`);
+    const dnsResult = await dnsResponse.json();
+    endpoint = dnsResult.Answer
+      ?.filter((record) => record.type === 16)
+      .map((record) => parseTxtAnswer(record.data))
+      .find(Boolean);
+    if (!endpoint || endpoint.port < 1 || endpoint.port > 65535) throw new Error("Invalid DoH STUN response");
+  } catch {
+    try {
+      const records = await resolveTxtWithTimeout(stunTxtName);
+      endpoint = records.map((parts) => parseTxtAnswer(parts.join(""))).find(Boolean);
+      if (!endpoint || endpoint.port < 1 || endpoint.port > 65535) throw new Error("Invalid resolver STUN response");
+    } catch {
+      if (endpointCache.value && endpointCache.staleUntil > Date.now()) return endpointCache.value;
+    }
   }
 
-  endpointCache = { expiresAt: Date.now() + 15000, value: endpoint };
+  if (!endpoint || endpoint.port < 1 || endpoint.port > 65535) throw new Error(`No valid STUN endpoint in ${stunTxtName}`);
+
+  endpointCache = {
+    expiresAt: Date.now() + 15000,
+    staleUntil: Date.now() + 300000,
+    value: endpoint
+  };
   return endpoint;
 }
 
